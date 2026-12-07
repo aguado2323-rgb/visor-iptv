@@ -6,6 +6,8 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.security.MessageDigest
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -29,6 +31,11 @@ class PairServer(
     private val onSubmit: suspend (what: String, value: String) -> String,
     /** Contenido de la copia de seguridad que se descarga desde el PC (se pide en el hilo principal). */
     private val backup: (() -> String)? = null,
+    /** Textos de la página, para usarla también al configurar la lista o restaurar la copia completa. */
+    private val intro: String = "Pega aquí la dirección del addon o la clave de tu cuenta. Se guarda cifrada en la tele.",
+    private val valueLabel: String = "Dirección o clave",
+    private val backupIntro: String = "Descarga un archivo con tus addons y cuentas debrid para restaurarlos más tarde, en esta tele o en otra.",
+    private val backupFileName: String = "visor-descubrir",
 ) {
     val code: String = "%06d".format(SecureRandom().nextInt(1_000_000))
     private var socket: ServerSocket? = null
@@ -39,7 +46,8 @@ class PairServer(
     /** Dirección que hay que abrir en el móvil, o null si la tele no está en una red local. */
     fun start(): String? {
         val ip = localIp() ?: return null
-        val s = try { bind(PORT) } catch (e: Exception) { try { bind(0) } catch (e2: Exception) { return null } }
+        // Solo en la dirección de la red de casa: no en IPv6 pública, VPN ni otras interfaces
+        val s = try { bind(ip, PORT) } catch (e: Exception) { try { bind(ip, 0) } catch (e2: Exception) { return null } }
         socket = s
         thread(name = "visor-pair", isDaemon = true) {
             while (!s.isClosed) {
@@ -47,18 +55,23 @@ class PairServer(
                 try { c.use { serve(it) } } catch (e: Exception) { }
             }
         }
-        return "http://$ip" + if (s.localPort == 80) "" else ":${s.localPort}"
+        return "http://${ip.hostAddress}" + if (s.localPort == 80) "" else ":${s.localPort}"
     }
 
     fun stop() { try { socket?.close() } catch (e: Exception) { } ; socket = null }
 
-    private fun bind(port: Int) = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(port), 4) }
+    private fun bind(ip: InetAddress, port: Int) = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(ip, port), 4) }
+
+    /** Compara el código sin que el tiempo de respuesta delate cuántas cifras coinciden. */
+    private fun codeOk(given: String?): Boolean =
+        given != null && MessageDigest.isEqual(given.trim().toByteArray(), code.toByteArray())
 
     private fun serve(c: Socket) {
         c.soTimeout = 8000
         val from = c.inetAddress
         if (!(from.isSiteLocalAddress || from.isLoopbackAddress || from.isLinkLocalAddress)) return
-        val input = c.getInputStream()
+        // Con búfer: las cabeceras se leen byte a byte y sin él cada byte es una llamada al sistema
+        val input = c.getInputStream().buffered(8192)
         val head = readHead(input) ?: return
         val lines = head.split("\r\n")
         val parts = lines.first().split(" ")
@@ -69,14 +82,15 @@ class PairServer(
 
         if (method == "GET" && path == BACKUP_PATH && backup != null) {
             val q = parts[1].substringAfter('?', "")
-            val ok = parseForm(q)["code"]?.trim() == code
+            val ok = codeOk(parseForm(q)["code"])
             if (ok) {
                 val bytes = runBlocking { withContext(Dispatchers.Main) { backup.invoke() } }.toByteArray(Charsets.UTF_8)
-                val name = "visor-descubrir-" + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date()) + ".json"
+                val name = "$backupFileName-" + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date()) + ".json"
                 val out = c.getOutputStream()
                 out.write(
                     ("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${bytes.size}\r\n" +
-                        "Content-Disposition: attachment; filename=\"$name\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray()
+                        "Content-Disposition: attachment; filename=\"$name\"\r\nCache-Control: no-store\r\n" +
+                        "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").toByteArray()
                 )
                 out.write(bytes)
                 out.flush()
@@ -105,7 +119,8 @@ class PairServer(
             val bytes = page.toByteArray(Charsets.UTF_8)
             out.write(
                 ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\n" +
-                    "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n").toByteArray()
+                    "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n" +
+                    "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: $CSP\r\nConnection: close\r\n\r\n").toByteArray()
             )
             out.write(bytes)
         }
@@ -113,7 +128,7 @@ class PairServer(
     }
 
     private fun submit(f: Map<String, String>): String {
-        if (f["code"]?.trim() != code) {
+        if (!codeOk(f["code"])) {
             if (++failures >= MAX_FAILURES) { stop(); onLocked?.invoke(); return form("Demasiados intentos. Vuelve a abrirlo en la tele.", true) }
             return form("El código no coincide con el de la tele.", true)
         }
@@ -133,14 +148,14 @@ class PairServer(
         val opts = options.joinToString("") { (k, label) -> "<option value=\"${esc(k)}\">${esc(label)}</option>" }
         val backupHtml = if (backup == null) "" else """
 <h1 style="margin-top:36px">Copia de seguridad</h1>
-<p>Descarga un archivo con tus addons y cuentas debrid para restaurarlos más tarde, en esta tele o en otra.
+<p>${esc(backupIntro)}
 Guárdalo en un sitio seguro: lleva dentro tus claves.</p>
 <form method="get" action="$BACKUP_PATH" autocomplete="off">
 <label>Código que ves en la tele</label><input name="code" inputmode="numeric" maxlength="6" required>
 <button type="submit">Descargar copia</button>
 </form>
 <form method="post" action="/" autocomplete="off" id="rf">
-<label>Restaurar una copia (sustituye los addons y cuentas actuales)</label>
+<label>Restaurar una copia (sustituye lo que hay ahora en la tele)</label>
 <input type="file" accept=".json,application/json" id="rfile">
 <input type="hidden" name="what" value="$RESTORE">
 <textarea name="value" id="rval" style="display:none"></textarea>
@@ -150,6 +165,12 @@ Guárdalo en un sitio seguro: lleva dentro tus claves.</p>
 <script>
 document.getElementById('rfile').addEventListener('change',function(e){var f=e.target.files[0];if(!f)return;var r=new FileReader();r.onload=function(){document.getElementById('rval').value=r.result};r.readAsText(f)});
 </script>"""
+        val mainForm = if (options.isEmpty()) "" else """<form method="post" action="/" autocomplete="off">
+<label>Código que ves en la tele</label><input name="code" inputmode="numeric" maxlength="6" required>
+<label>Qué vas a añadir</label><select name="what">$opts</select>
+<label>${esc(valueLabel)}</label><textarea name="value" required autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+<button type="submit">Enviar a la tele</button>
+</form>"""
         val note = if (message == null) "" else "<p class=\"${if (error) "err" else "ok"}\">${esc(message)}</p>"
         return """<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Visor</title>
@@ -161,14 +182,9 @@ input,select,textarea,button{width:100%;box-sizing:border-box;font-size:16px;pad
 textarea{min-height:96px}button{margin-top:20px;background:#f2f2f3;color:#0b0b0d;font-weight:600;border:0}
 .ok{color:#5ad28a}.err{color:#ff7a7f}
 </style></head><body>
-<h1>Visor</h1><p>Pega aquí la dirección del addon o la clave de tu cuenta. Se guarda cifrada en la tele.</p>
+<h1>Visor</h1><p>${esc(intro)}</p>
 $note
-<form method="post" action="/" autocomplete="off">
-<label>Código que ves en la tele</label><input name="code" inputmode="numeric" maxlength="6" required>
-<label>Qué vas a añadir</label><select name="what">$opts</select>
-<label>Dirección o clave</label><textarea name="value" required autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-<button type="submit">Enviar a la tele</button>
-</form>
+$mainForm
 $backupHtml
 </body></html>"""
     }
@@ -182,6 +198,8 @@ $backupHtml
         private const val MAX_BODY = 512 * 1024
         private const val MAX_HEAD = 8192
         private const val MAX_FAILURES = 5
+        // La página no carga nada de fuera y solo envía formularios a la propia tele
+        private const val CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
         private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
@@ -210,12 +228,12 @@ $backupHtml
             } catch (e: Exception) { null }
         }.toMap()
 
-        private fun localIp(): String? = try {
+        private fun localIp(): InetAddress? = try {
             NetworkInterface.getNetworkInterfaces().asSequence()
                 .filter { it.isUp && !it.isLoopback }
                 .flatMap { it.inetAddresses.asSequence() }
                 .filterIsInstance<Inet4Address>()
-                .firstOrNull { it.isSiteLocalAddress }?.hostAddress
+                .firstOrNull { it.isSiteLocalAddress }
         } catch (e: Exception) {
             null
         }

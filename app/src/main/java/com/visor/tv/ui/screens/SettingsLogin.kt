@@ -32,6 +32,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.visor.tv.Nav
 import com.visor.tv.VisorApp
 import com.visor.tv.data.Account
@@ -50,10 +51,24 @@ import java.util.Locale
 
 // ---------------- Inicio de sesión ----------------
 
+/** Formas de dar de alta la lista en la primera pantalla. */
+private enum class LoginMode(val label: String) { URL("Enlace completo"), FIELDS("Servidor y usuario"), PHONE("Desde el móvil o el PC") }
+
+/** Lee un enlace completo o "servidor / usuario / contraseña" (uno por línea); null si no se reconoce. */
+internal fun parseListInput(text: String): Account? {
+    val t = text.trim()
+    parseXtreamLink(t)?.let { return it }
+    val lines = t.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    if (lines.size >= 3 && lines[0].startsWith("http")) return Account(baseOf(lines[0]), lines[1], lines[2])
+    return null
+}
+
 @Composable
 fun LoginScreen(app: VisorApp) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
+    var mode by remember { mutableStateOf(LoginMode.URL) }
+    var link by remember { mutableStateOf("") }
     var server by remember { mutableStateOf("https://") }
     var user by remember { mutableStateOf("") }
     var pass by remember { mutableStateOf("") }
@@ -79,34 +94,111 @@ fun LoginScreen(app: VisorApp) {
         )
     }
 
-    Box(Modifier.fillMaxSize().background(p.bg), contentAlignment = Alignment.Center) {
-        Column(Modifier.width(420.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            T("Visor", Type.title)
-            T("Introduce los datos Xtream de tu proveedor, o pega en Servidor el enlace M3U completo y se rellenan solos. Se guardan cifrados en este aparato.", Type.small, p.muted, maxLines = 3)
-            field("Servidor o enlace M3U", server, { v ->
-                val t = v.trim()
-                val parsed = parseXtreamLink(t)
-                if (parsed != null) { server = parsed.server; user = parsed.user; pass = parsed.pass } else server = t
-            })
-            field("Usuario", user, { user = it.trim() })
-            field("Contraseña", pass, { pass = it }, password = true)
-            if (error != null) T(error!!, Type.small, p.rec, maxLines = 3)
-            TvButton(if (busy) "Comprobando…" else "Entrar", focusRequester = first, onClick = {
-                if (busy) return@TvButton
-                if (!server.startsWith("http")) { error = "El servidor debe empezar por http:// o https://"; return@TvButton }
-                if (!server.startsWith("https://")) error = "Aviso: sin https, la contraseña viaja sin cifrar."
-                busy = true
-                scope.launch {
-                    try {
-                        app.repo.login(Account(baseOf(server), user, pass))
-                    } catch (e: Exception) {
-                        error = "No se pudo entrar: ${e.message ?: "error de conexión"}"
-                    } finally {
-                        busy = false
-                    }
-                }
-            })
+    /** Comprueba la cuenta con el proveedor y la guarda; devuelve el mensaje de error o null si entró. */
+    suspend fun tryLogin(a: Account): String? {
+        if (!a.server.startsWith("http")) return "El servidor debe empezar por http:// o https://"
+        if (a.user.isBlank() || a.pass.isBlank()) return "Faltan el usuario o la contraseña."
+        return try {
+            app.repo.login(Account(baseOf(a.server), a.user.trim(), a.pass)); null
+        } catch (e: Exception) {
+            "No se pudo entrar: ${e.message ?: "error de conexión"}"
         }
+    }
+
+    fun submit(a: Account?) {
+        if (busy) return
+        if (a == null) { error = "No encuentro el usuario y la contraseña en ese enlace. Debe ser del tipo http://servidor:puerto/get.php?username=…&password=…"; return }
+        busy = true; error = null
+        scope.launch { try { error = tryLogin(a) } finally { busy = false } }
+    }
+
+    Box(Modifier.fillMaxSize().background(p.bg), contentAlignment = Alignment.Center) {
+        Column(Modifier.width(520.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            T("Visor", Type.title)
+            T("Añade tu lista de IPTV. Se guarda cifrada en este aparato.", Type.small, p.muted, maxLines = 2)
+            // Pestañas: cambian la forma de introducir la lista con solo mover el foco
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LoginMode.entries.forEach { m ->
+                    TvButton(
+                        m.label,
+                        selected = m == mode,
+                        focusRequester = if (m == LoginMode.URL) first else null,
+                        onFocused = { if (mode != m) { mode = m; error = null } },
+                        onClick = { mode = m; error = null },
+                    )
+                }
+            }
+            when (mode) {
+                LoginMode.URL -> {
+                    T("Pega el enlace que te dio tu proveedor (M3U o get.php). El usuario y la contraseña se sacan de él.", Type.small, p.muted, maxLines = 2)
+                    field("Enlace de la lista", link, { link = it.trim() })
+                    TvButton(if (busy) "Comprobando…" else "Entrar", onClick = { submit(parseListInput(link)) })
+                }
+                LoginMode.FIELDS -> {
+                    field("Servidor (http://servidor:puerto)", server, { v ->
+                        val t = v.trim()
+                        val parsed = parseXtreamLink(t)
+                        if (parsed != null) { server = parsed.server; user = parsed.user; pass = parsed.pass } else server = t
+                    })
+                    field("Usuario", user, { user = it.trim() })
+                    field("Contraseña", pass, { pass = it }, password = true)
+                    TvButton(if (busy) "Comprobando…" else "Entrar", onClick = { submit(Account(server, user, pass)) })
+                }
+                LoginMode.PHONE -> PhoneLogin(onAccount = { a -> tryLogin(a)?.let { throw IllegalArgumentException(it) } ?: "Lista añadida. Ya puedes usar la tele." })
+            }
+            if (error != null) T(error!!, Type.small, p.rec, maxLines = 3)
+            val insecure = (mode == LoginMode.FIELDS && server.startsWith("http://")) || (mode == LoginMode.URL && link.startsWith("http://"))
+            if (insecure) T("Aviso: sin https, la contraseña viaja sin cifrar.", Type.small, p.muted)
+        }
+    }
+    LaunchedEffect(Unit) { kotlinx.coroutines.delay(50); try { first.requestFocus() } catch (_: Exception) { } }
+}
+
+/** La tele abre una página en la red de casa: desde el móvil o el PC se pega el enlace o los datos de la lista. */
+@Composable
+private fun PhoneLogin(onAccount: suspend (Account) -> String) {
+    val p = LocalPalette.current
+    var locked by remember { mutableStateOf(false) }
+    val server = remember {
+        com.visor.tv.addons.PairServer(
+            listOf(
+                "url" to "Enlace completo de la lista (M3U o get.php)",
+                "fields" to "Servidor, usuario y contraseña (uno por línea)",
+            ),
+            onSubmit = { what, value ->
+                val a = (if (what == "url") parseXtreamLink(value.trim()) else parseListInput(value))
+                    ?: throw IllegalArgumentException(
+                        if (what == "url") "No encuentro el usuario y la contraseña en ese enlace."
+                        else "Escribe el servidor (con http:// o https://), el usuario y la contraseña, cada uno en su línea."
+                    )
+                onAccount(a)
+            },
+            intro = "Añade tu lista de IPTV a la tele. Se guarda cifrada en ella.",
+            valueLabel = "Enlace, o servidor, usuario y contraseña",
+        )
+    }
+    val address = remember { server.start() }
+    androidx.compose.runtime.DisposableEffect(server) {
+        server.onLocked = { locked = true }
+        onDispose { server.stop() }
+    }
+    if (address == null) {
+        T("La tele no parece estar conectada a una red local. Usa una de las otras dos opciones.", Type.body, p.rec, maxLines = 3)
+    } else {
+        T("Con el móvil o el PC en la misma red, abre en el navegador:", Type.body, p.muted)
+        LoginBigText(address.removePrefix("http://"))
+        T("y escribe este código:", Type.body, p.muted)
+        LoginBigText(server.code)
+        T("Úsalo solo en la red de tu casa. La página se cierra al entrar o al salir de aquí.", Type.small, p.muted, maxLines = 2)
+        if (locked) T("Demasiados códigos equivocados: la página se ha cerrado. Cambia de opción y vuelve a esta.", Type.small, p.rec, maxLines = 2)
+    }
+}
+
+@Composable
+private fun LoginBigText(text: String) {
+    val p = LocalPalette.current
+    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface).padding(vertical = 12.dp, horizontal = 16.dp)) {
+        T(text, Type.title.copy(fontSize = 26.sp, letterSpacing = 2.sp), maxLines = 2)
     }
 }
 
