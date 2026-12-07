@@ -136,6 +136,11 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
     var lastKey by remember { mutableLongStateOf(System.currentTimeMillis()) }
     /** OK del mando ha pausado la película: los controles se abren con el foco en "Reanudar". */
     var pausedByOk by remember { mutableStateOf(false) }
+    /**
+     * El OK que ha pausado aún no se ha soltado. Los botones se pulsan al soltar la tecla, así que si no se
+     * descarta, ese mismo OK pulsaría "Reanudar" nada más recibir el foco y el vídeo seguiría.
+     */
+    var swallowOk by remember { mutableStateOf(false) }
     var tracksVersion by remember { mutableStateOf(0) }
     // Pausar y rebobinar el directo
     var liveDelay by remember { mutableLongStateOf(0L) }
@@ -317,6 +322,10 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
             .background(Color.Black)
             .onPreviewKeyEvent { e ->
                 if (e.type == KeyEventType.KeyDown) lastKey = System.currentTimeMillis()
+                if (swallowOk && (e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+                    if (e.type == KeyEventType.KeyUp) swallowOk = false
+                    return@onPreviewKeyEvent true
+                }
                 if (e.type != KeyEventType.KeyDown || overlay || guide || nextShown) return@onPreviewKeyEvent false
                 when (e.key) {
                     Key.DirectionUp -> { if (isLive) zap(-1) else overlay = true; true }
@@ -335,6 +344,7 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
                             if (engine.isPlaying()) engine.togglePause()
                             playing = false
                             pausedByOk = true
+                            swallowOk = true
                             overlay = true
                         }
                         true
