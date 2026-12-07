@@ -78,6 +78,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class PlayerActivity : ComponentActivity() {
+    /** Lo pone la pantalla del reproductor: guarda por dónde ibas y para el vídeo. */
+    var stopPlayback: (() -> Unit)? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -89,6 +92,18 @@ class PlayerActivity : ComponentActivity() {
                 PlayerScreen(app) { finish() }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Al salir de la app (botón Inicio, otra app, pantalla apagada) el vídeo nunca sigue sonando
+        // en segundo plano: se guarda por dónde ibas, se para y se cierra la app.
+        // Si el propio reproductor se está cerrando (Atrás, "Ver en ventana") no hay que hacer nada.
+        if (isFinishing || isChangingConfigurations) return
+        stopPlayback?.invoke()
+        stopPlayback = null
+        (application as VisorApp).folders.relockAll()
+        finishAffinity()
     }
 }
 
@@ -119,6 +134,8 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
     var dur by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(true) }
     var lastKey by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    /** OK del mando ha pausado la película: los controles se abren con el foco en "Reanudar". */
+    var pausedByOk by remember { mutableStateOf(false) }
     var tracksVersion by remember { mutableStateOf(0) }
     // Pausar y rebobinar el directo
     var liveDelay by remember { mutableLongStateOf(0L) }
@@ -216,7 +233,13 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
             else if (!isLive) onExit()
         }
         start(item)
+        (ctx as? PlayerActivity)?.stopPlayback = {
+            sourceJob?.cancel()
+            saveProgress()
+            if (engine.isPlaying()) engine.togglePause()
+        }
         onDispose {
+            (ctx as? PlayerActivity)?.stopPlayback = null
             sourceJob?.cancel()
             saveProgress()
             engine.release()
@@ -236,7 +259,7 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
             pos = engine.position(); dur = engine.duration(); playing = engine.isPlaying()
             liveDelay = engine.liveDelayMs(); liveWindow = engine.liveWindowMs()
             if (notice != null && System.currentTimeMillis() - noticeAt > 4000) notice = null
-            if (overlay && !panel && error == null && System.currentTimeMillis() - lastKey > 6000) overlay = false
+            if (overlay && !panel && error == null && (playing || isLive) && System.currentTimeMillis() - lastKey > 6000) overlay = false
             if (guide && System.currentTimeMillis() - lastKey > 15000) guide = false
             // Últimos 20 s del capítulo (créditos): ofrece el siguiente
             if (hasNext() && !nextShown && !nextDismissed && dur > 60_000 && dur - pos in 1..20_000) {
@@ -250,8 +273,10 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
         if (guide) return@LaunchedEffect // la guía coloca el foco en el canal actual
         if (!overlay) try { rootFocus.requestFocus() } catch (_: Exception) { }
         else try {
-            // En películas y series el foco va a la barra de tiempo para poder avanzar enseguida
-            if (!isLive && engine.duration() > 0) seekFocus.requestFocus() else firstButton.requestFocus()
+            // Pausado con OK: el foco va a "Reanudar" para seguir viendo con otro OK.
+            // Si no, en películas y series va a la barra de tiempo para poder avanzar enseguida.
+            if (pausedByOk) { pausedByOk = false; firstButton.requestFocus() }
+            else if (!isLive && engine.duration() > 0) seekFocus.requestFocus() else firstButton.requestFocus()
         } catch (_: Exception) { }
     }
 
@@ -303,7 +328,17 @@ private fun PlayerScreen(app: VisorApp, onExit: () -> Unit) {
                     Key.MediaRewind -> { engine.seekBy(-10_000); true }
                     Key.Menu -> { overlay = true; if (!isLive) panel = true; true }
                     // En directo, OK abre la guía de canales sin salir del vídeo; ≡ Menú muestra los controles.
-                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> { if (isLive) guide = true else overlay = true; true }
+                    // En películas y series, OK pausa el vídeo y muestra los controles.
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                        if (isLive) guide = true
+                        else {
+                            if (engine.isPlaying()) engine.togglePause()
+                            playing = false
+                            pausedByOk = true
+                            overlay = true
+                        }
+                        true
+                    }
                     else -> false
                 }
             }
